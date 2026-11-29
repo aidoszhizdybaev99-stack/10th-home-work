@@ -1,6 +1,7 @@
 // Telegram-бот на Cloudflare Worker: погода в твоём городе и курсы валют.
 // Telegram сам присылает сообщения на адрес /Telegram (webhook).
 // Команды: /city (запомнить город), /weather (погода) и /rates (курсы).
+// Без команды: название города — погода, название валюты — курс.
 
 import { env } from "cloudflare:workers";
 import { webhookSecret } from "./secret.ts";
@@ -65,15 +66,21 @@ async function weatherText(chatId: number): Promise<string> {
 	const settings = await env.CITY_KV.get<ChatSettings>(String(chatId), "json");
 	if (!settings) return "Напиши /city и свой город";
 
+	return (
+		(await cityWeatherText(settings.city)) ??
+		`Не нашёл город «${settings.city}». Напиши /city и свой город ещё раз`
+	);
+}
+
+// Погода в любом городе. Если такого города нет, возвращает null
+async function cityWeatherText(city: string): Promise<string | null> {
 	// Погоде нужны координаты, поэтому сначала ищем город по названию
-	const query = new URLSearchParams({ name: settings.city, count: "1", language: "ru" });
+	const query = new URLSearchParams({ name: city, count: "1", language: "ru" });
 	const { results } = await getJson<Geocoding>(
 		`https://geocoding-api.open-meteo.com/v1/search?${query}`,
 	);
 	const place = results?.[0];
-	if (!place) {
-		return `Не нашёл город «${settings.city}». Напиши /city и свой город ещё раз`;
-	}
+	if (!place) return null;
 
 	const { current } = await getJson<Weather>(
 		`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,wind_speed_10m`,
@@ -94,8 +101,61 @@ async function ratesText(): Promise<string> {
 	);
 }
 
+// Какими словами можно назвать валюту
+const CURRENCY_WORDS = new Map(
+	Object.entries({
+		USD: ["usd", "доллар", "доллары", "бакс", "$"],
+		EUR: ["eur", "евро", "€"],
+		RUB: ["rub", "рубль", "рубли", "₽"],
+		KZT: ["kzt", "тенге", "₸"],
+		TRY: ["try", "лира", "лиры"],
+		CNY: ["cny", "юань", "юани"],
+		GBP: ["gbp", "фунт", "фунты", "£"],
+		JPY: ["jpy", "иена", "йена"],
+		KGS: ["kgs", "сом"],
+		UZS: ["uzs", "сум"],
+		AED: ["aed", "дирхам"],
+		CHF: ["chf", "франк"],
+	}).flatMap(([code, words]) => words.map((word) => [word, code] as const)),
+);
+
+// "евро" -> ["EUR"], "usd rub" -> ["USD", "RUB"], "Астана" -> null
+function findCurrencies(text: string): string[] | null {
+	const words = text.toLowerCase().split(/[\s/]+/);
+	if (words.length > 2) return null;
+
+	const codes: string[] = [];
+	for (const word of words) {
+		const code = CURRENCY_WORDS.get(word);
+		if (!code) return null;
+		codes.push(code);
+	}
+	return codes;
+}
+
+// Одна валюта — курс к тенге, две — курс первой ко второй
+async function currencyText([first = "USD", second = "KZT"]: string[]): Promise<string> {
+	// Для самого тенге показываем, сколько тенге стоит доллар
+	const base = first === second ? "USD" : first;
+	const { rate } = await getCurrency(base, second);
+	return `💱 1 ${base} = ${rate} ${second}`;
+}
+
+// Обычное сообщение без команды: это валюта или город
+async function plainText(text: string): Promise<string> {
+	if (text.toLowerCase() === "привет") return HELP_TEXT;
+
+	const currencies = findCurrencies(text);
+	if (currencies) return await currencyText(currencies);
+
+	return (
+		(await cityWeatherText(text)) ??
+		`Не нашёл «${text}». Напиши название города или валюты, например: Астана или евро`
+	);
+}
+
 const HELP_TEXT =
-	"Привет! Я умею:\n/city Астана — запомнить твой город\n/weather — погода в твоём городе\n/rates — курсы доллара и лиры к тенге и кросс-курс";
+	"Привет! Я умею:\nНапиши город (Астана) — покажу погоду\nНапиши валюту (доллар, EUR, usd rub) — покажу курс\n/city Астана — запомнить твой город\n/weather — погода в твоём городе\n/rates — курсы доллара и лиры к тенге и кросс-курс";
 
 async function replyText(chatId: number, text: string): Promise<string> {
 	// "/city@my_bot Нью Йорк" -> команда "/city", аргумент "Нью Йорк"
@@ -106,7 +166,8 @@ async function replyText(chatId: number, text: string): Promise<string> {
 		if (command === "/city") return await cityText(chatId, rest.join(" "));
 		if (command === "/weather") return await weatherText(chatId);
 		if (command === "/rates") return await ratesText();
-		return HELP_TEXT;
+		if (command.startsWith("/")) return HELP_TEXT;
+		return await plainText(text.trim());
 	} catch (error) {
 		console.error("Ошибка команды", command, error instanceof Error ? error.message : error);
 		return "⚠️ Что-то пошло не так, попробуй ещё раз позже";
