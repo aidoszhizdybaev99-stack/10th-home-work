@@ -1,6 +1,7 @@
 // Telegram-бот на Cloudflare Worker: погода в твоём городе и курсы валют.
 // Telegram сам присылает сообщения на адрес /Telegram (webhook).
-// Команды: /city (запомнить город), /weather (погода) и /rates (курсы).
+// Команды: /city (запомнить город), /name (запомнить имя), /weather (погода),
+// /planes (самолёты над городом) и /rates (курсы).
 // Без команды: название города — погода, название валюты — курс.
 
 import { env } from "cloudflare:workers";
@@ -14,8 +15,10 @@ interface TelegramUpdate {
 }
 
 // То, что лежит в KV под ключом «id чата»
+// Любого поля может не быть: например, имя уже сказали, а город ещё нет
 interface ChatSettings {
-	city: string;
+	city?: string;
+	name?: string;
 }
 
 // Ответ поиска города. Если ничего не найдено, results нет вовсе
@@ -31,6 +34,31 @@ interface Weather {
 	current: {
 		temperature_2m: number;
 		wind_speed_10m: number;
+	};
+}
+
+// Самолёты рядом с точкой (adsb.lol). Высота в футах, скорость в узлах
+interface Planes {
+	ac: {
+		flight?: string; // позывной рейса
+		t?: string; // тип самолёта
+		alt_baro?: number | "ground";
+		gs?: number;
+	}[];
+}
+
+// Маршрут рейса по позывному (adsbdb.com)
+interface Airport {
+	municipality: string; // город по-английски
+	iata_code: string;
+}
+
+interface Route {
+	response: {
+		flightroute?: {
+			origin: Airport;
+			destination: Airport;
+		};
 	};
 }
 
@@ -57,44 +85,106 @@ function getCurrency(base: string, quote: string): Promise<Currency> {
 async function cityText(chatId: number, city: string): Promise<string> {
 	if (!city) return "Напиши /city и свой город, например: /city Астана";
 
-	const settings: ChatSettings = { city };
-	await env.CITY_KV.put(String(chatId), JSON.stringify(settings));
+	await saveSettings(chatId, { city });
 	return `✅ Запомнил город: ${city}`;
 }
 
+async function nameText(chatId: number, name: string): Promise<string> {
+	if (!name) return "Напиши /name и своё имя, например: /name Айдос";
+
+	await saveSettings(chatId, { name });
+	return `✅ Приятно познакомиться, ${name}!`;
+}
+
+// Меняет только переданные поля, остальные настройки остаются
+async function saveSettings(chatId: number, changes: ChatSettings): Promise<void> {
+	const settings: ChatSettings = { ...(await readSettings(chatId)), ...changes };
+	await env.CITY_KV.put(String(chatId), JSON.stringify(settings));
+}
+
 // ChatSettings не гарантирует, что в KV лежит именно это, поэтому проверяем сами.
-// Если записи нет, это не JSON или в нём нет города, возвращает null
-async function readSettings(chatId: number): Promise<ChatSettings | null> {
+// Берём только непустые строки. Если записи нет или это не JSON, настроек нет
+async function readSettings(chatId: number): Promise<ChatSettings> {
 	const raw = await env.CITY_KV.get(String(chatId));
-	if (raw === null) return null;
+	const settings: ChatSettings = {};
+	if (raw === null) return settings;
 
 	try {
-		const data = JSON.parse(raw) as { city?: unknown } | null;
-		const city = data?.city;
-		return typeof city === "string" && city.trim() ? { city } : null;
+		const data = JSON.parse(raw) as { city?: unknown; name?: unknown } | null;
+		if (typeof data?.city === "string" && data.city.trim()) settings.city = data.city;
+		if (typeof data?.name === "string" && data.name.trim()) settings.name = data.name;
 	} catch {
-		return null;
+		// Не JSON: считаем, что ничего не сохранено
 	}
+	return settings;
 }
 
 async function weatherText(chatId: number): Promise<string> {
-	const settings = await readSettings(chatId);
-	if (!settings) return "Напиши /city и свой город";
+	const { city, name } = await readSettings(chatId);
+	if (!city) return "Напиши /city и свой город";
 
-	return (
-		(await cityWeatherText(settings.city)) ??
-		`Не нашёл город «${settings.city}». Напиши /city и свой город ещё раз`
-	);
+	const weather = await cityWeatherText(city);
+	if (!weather) return `Не нашёл город «${city}». Напиши /city и свой город ещё раз`;
+	return name ? `${name}, вот погода:\n${weather}` : weather;
 }
 
-// Погода в любом городе. Если такого города нет, возвращает null
-async function cityWeatherText(city: string): Promise<string | null> {
-	// Погоде нужны координаты, поэтому сначала ищем город по названию
+// Самолёты в воздухе в радиусе 100 км. Без названия берём сохранённый город
+async function planesText(chatId: number, wanted: string): Promise<string> {
+	const city = wanted || (await readSettings(chatId)).city;
+	if (!city) return "Напиши /city и свой город";
+
+	const place = await findPlace(city);
+	if (!place) return `Не нашёл город «${city}»`;
+
+	// Радиус задаётся в морских милях: 54 мили — это 100 км
+	const { ac } = await getJson<Planes>(
+		`https://api.adsb.lol/v2/lat/${place.latitude}/lon/${place.longitude}/dist/54`,
+	);
+	// Оставляем только те, что летят, а не стоят на земле
+	const flying = ac.filter((plane) => typeof plane.alt_baro === "number");
+	if (flying.length === 0) return `✈️ ${place.name}: сейчас самолётов рядом не видно`;
+
+	// Маршруты всех пяти самолётов запрашиваем одновременно
+	const lines = await Promise.all(
+		flying.slice(0, 5).map(async (plane) => {
+			const callsign = plane.flight?.trim();
+			const height = Math.round(Number(plane.alt_baro) * 0.3048);
+			const speed = plane.gs === undefined ? "" : `, ${Math.round(plane.gs * 1.852)} км/ч`;
+			const type = plane.t ? ` (${plane.t})` : "";
+			const route = callsign ? await routeText(callsign) : "маршрут неизвестен";
+			return `${callsign || "без позывного"}${type}: ${route}\n   высота ${height} м${speed}`;
+		}),
+	);
+	return `✈️ ${place.name}, в радиусе 100 км: ${flying.length}\n${lines.join("\n")}\nДанные: adsb.lol, маршруты: adsbdb.com`;
+}
+
+// Откуда и куда летит рейс. Знают не все позывные, это не должно ломать весь ответ
+async function routeText(callsign: string): Promise<string> {
+	try {
+		const { response } = await getJson<Route>(
+			`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`,
+		);
+		if (!response.flightroute) return "маршрут неизвестен";
+
+		const { origin, destination } = response.flightroute;
+		return `${origin.municipality} (${origin.iata_code}) → ${destination.municipality} (${destination.iata_code})`;
+	} catch {
+		return "маршрут неизвестен";
+	}
+}
+
+// Поиск города по названию. Погоде и самолётам нужны его координаты
+async function findPlace(city: string) {
 	const query = new URLSearchParams({ name: city, count: "1", language: "ru" });
 	const { results } = await getJson<Geocoding>(
 		`https://geocoding-api.open-meteo.com/v1/search?${query}`,
 	);
-	const place = results?.[0];
+	return results?.[0];
+}
+
+// Погода в любом городе. Если такого города нет, возвращает null
+async function cityWeatherText(city: string): Promise<string | null> {
+	const place = await findPlace(city);
 	if (!place) return null;
 
 	const { current } = await getJson<Weather>(
@@ -157,8 +247,8 @@ async function currencyText([first = "USD", second = "KZT"]: string[]): Promise<
 }
 
 // Обычное сообщение без команды: это валюта или город
-async function plainText(text: string): Promise<string> {
-	if (text.toLowerCase() === "привет") return HELP_TEXT;
+async function plainText(chatId: number, text: string): Promise<string> {
+	if (text.toLowerCase() === "привет") return await helpText(chatId);
 
 	const currencies = findCurrencies(text);
 	if (currencies) return await currencyText(currencies);
@@ -170,7 +260,12 @@ async function plainText(text: string): Promise<string> {
 }
 
 const HELP_TEXT =
-	"Привет! Я умею:\nНапиши город (Астана) — покажу погоду\nНапиши валюту (доллар, EUR, usd rub) — покажу курс\n/city Астана — запомнить твой город\n/weather — погода в твоём городе\n/rates — курсы доллара и лиры к тенге и кросс-курс";
+	"Я умею:\nНапиши город (Астана) — покажу погоду\nНапиши валюту (доллар, EUR, usd rub) — покажу курс\n/name Айдос — запомнить твоё имя\n/city Астана — запомнить твой город\n/weather — погода в твоём городе\n/planes — самолёты над твоим городом (или /planes Алматы)\n/rates — курсы доллара и лиры к тенге и кросс-курс";
+
+async function helpText(chatId: number): Promise<string> {
+	const { name } = await readSettings(chatId);
+	return `Привет${name ? `, ${name}` : ""}! ${HELP_TEXT}`;
+}
 
 async function replyText(chatId: number, text: string): Promise<string> {
 	// "/city@my_bot Нью Йорк" -> команда "/city", аргумент "Нью Йорк"
@@ -179,10 +274,12 @@ async function replyText(chatId: number, text: string): Promise<string> {
 
 	try {
 		if (command === "/city") return await cityText(chatId, rest.join(" "));
+		if (command === "/name") return await nameText(chatId, rest.join(" "));
 		if (command === "/weather") return await weatherText(chatId);
+		if (command === "/planes") return await planesText(chatId, rest.join(" "));
 		if (command === "/rates") return await ratesText();
-		if (command.startsWith("/")) return HELP_TEXT;
-		return await plainText(text.trim());
+		if (command.startsWith("/")) return await helpText(chatId);
+		return await plainText(chatId, text.trim());
 	} catch (error) {
 		console.error("Ошибка команды", command, error instanceof Error ? error.message : error);
 		return "⚠️ Что-то пошло не так, попробуй ещё раз позже";
