@@ -59,7 +59,7 @@ async function ratesText(): Promise<string> {
 }
 
 const HELP_TEXT =
-	"Я умею:\n/weather — погода в Алматы\n/rates — курсы доллара и лиры к тенге и кросс-курс";
+	"Привет! Я умею:\n/weather — погода в Алматы\n/rates — курсы доллара и лиры к тенге и кросс-курс";
 
 async function replyText(text: string): Promise<string> {
 	// "/weather@my_bot лишний текст" -> "/weather"
