@@ -62,8 +62,23 @@ async function cityText(chatId: number, city: string): Promise<string> {
 	return `✅ Запомнил город: ${city}`;
 }
 
+// ChatSettings не гарантирует, что в KV лежит именно это, поэтому проверяем сами.
+// Если записи нет, это не JSON или в нём нет города, возвращает null
+async function readSettings(chatId: number): Promise<ChatSettings | null> {
+	const raw = await env.CITY_KV.get(String(chatId));
+	if (raw === null) return null;
+
+	try {
+		const data = JSON.parse(raw) as { city?: unknown } | null;
+		const city = data?.city;
+		return typeof city === "string" && city.trim() ? { city } : null;
+	} catch {
+		return null;
+	}
+}
+
 async function weatherText(chatId: number): Promise<string> {
-	const settings = await env.CITY_KV.get<ChatSettings>(String(chatId), "json");
+	const settings = await readSettings(chatId);
 	if (!settings) return "Напиши /city и свой город";
 
 	return (
