@@ -1,5 +1,6 @@
 // Telegram-бот на Cloudflare Worker: погода в Алматы и курсы валют.
 // Telegram сам присылает сообщения на адрес /Telegram (webhook).
+// Команды: /weather и /rates.
 
 import { env } from "cloudflare:workers";
 import { webhookSecret } from "./secret.ts";
