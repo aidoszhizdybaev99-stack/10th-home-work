@@ -49,8 +49,7 @@ interface Planes {
 
 // Маршрут рейса по позывному (adsbdb.com)
 interface Airport {
-	municipality: string; // город по-английски
-	iata_code: string;
+	iata_code: string; // код аэропорта, например ALA
 }
 
 interface Route {
@@ -167,7 +166,7 @@ async function routeText(callsign: string): Promise<string> {
 		if (!response.flightroute) return "маршрут неизвестен";
 
 		const { origin, destination } = response.flightroute;
-		return `${origin.municipality} (${origin.iata_code}) → ${destination.municipality} (${destination.iata_code})`;
+		return `${origin.iata_code} → ${destination.iata_code}`;
 	} catch {
 		return "маршрут неизвестен";
 	}
