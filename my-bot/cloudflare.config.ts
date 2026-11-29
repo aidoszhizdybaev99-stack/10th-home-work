@@ -18,6 +18,8 @@ export default defineConfig({
 			// Значения секретов в код не пишутся
 			BOT_TOKEN: bindings.secret(),
 			WEBHOOK_SECRET: bindings.secret(),
+			// KV my-bot-memory: город каждого чата
+			CITY_KV: bindings.kv({ id: "45ba0a707cd2402d9c8f67c8e58b5b87" }),
 		},
 	},
 });

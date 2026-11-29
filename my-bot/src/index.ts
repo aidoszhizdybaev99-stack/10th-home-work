@@ -1,6 +1,6 @@
-// Telegram-бот на Cloudflare Worker: погода в Алматы и курсы валют.
+// Telegram-бот на Cloudflare Worker: погода в твоём городе и курсы валют.
 // Telegram сам присылает сообщения на адрес /Telegram (webhook).
-// Команды: /weather (погода) и /rates (курсы).
+// Команды: /city (запомнить город), /weather (погода) и /rates (курсы).
 
 import { env } from "cloudflare:workers";
 import { webhookSecret } from "./secret.ts";
@@ -10,6 +10,20 @@ interface TelegramUpdate {
 		chat: { id: number };
 		text?: string;
 	};
+}
+
+// То, что лежит в KV под ключом «id чата»
+interface ChatSettings {
+	city: string;
+}
+
+// Ответ поиска города. Если ничего не найдено, results нет вовсе
+interface Geocoding {
+	results?: {
+		name: string;
+		latitude: number;
+		longitude: number;
+	}[];
 }
 
 interface Weather {
@@ -39,11 +53,32 @@ function getCurrency(base: string, quote: string): Promise<Currency> {
 }
 
 // ---------- Тексты ответов ----------
-async function weatherText(): Promise<string> {
-	const { current } = await getJson<Weather>(
-		"https://api.open-meteo.com/v1/forecast?latitude=43.24&longitude=76.89&current=temperature_2m,wind_speed_10m",
+async function cityText(chatId: number, city: string): Promise<string> {
+	if (!city) return "Напиши /city и свой город, например: /city Астана";
+
+	const settings: ChatSettings = { city };
+	await env.CITY_KV.put(String(chatId), JSON.stringify(settings));
+	return `✅ Запомнил город: ${city}`;
+}
+
+async function weatherText(chatId: number): Promise<string> {
+	const settings = await env.CITY_KV.get<ChatSettings>(String(chatId), "json");
+	if (!settings) return "Напиши /city и свой город";
+
+	// Погоде нужны координаты, поэтому сначала ищем город по названию
+	const query = new URLSearchParams({ name: settings.city, count: "1", language: "ru" });
+	const { results } = await getJson<Geocoding>(
+		`https://geocoding-api.open-meteo.com/v1/search?${query}`,
 	);
-	return `🌤 В Алматы сейчас ${current.temperature_2m} °C\n💨 Ветер ${current.wind_speed_10m} км/ч`;
+	const place = results?.[0];
+	if (!place) {
+		return `Не нашёл город «${settings.city}». Напиши /city и свой город ещё раз`;
+	}
+
+	const { current } = await getJson<Weather>(
+		`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,wind_speed_10m`,
+	);
+	return `🌤 ${place.name}: сейчас ${current.temperature_2m} °C\n💨 Ветер ${current.wind_speed_10m} км/ч`;
 }
 
 // Кросс-курс USD → TRY через KZT. Нужны оба курса, поэтому Promise.all.
@@ -60,14 +95,16 @@ async function ratesText(): Promise<string> {
 }
 
 const HELP_TEXT =
-	"Привет! Я умею:\n/weather — погода в Алматы\n/rates — курсы доллара и лиры к тенге и кросс-курс";
+	"Привет! Я умею:\n/city Астана — запомнить твой город\n/weather — погода в твоём городе\n/rates — курсы доллара и лиры к тенге и кросс-курс";
 
-async function replyText(text: string): Promise<string> {
-	// "/weather@my_bot лишний текст" -> "/weather"
-	const command = (text.split(" ")[0] ?? "").split("@")[0];
+async function replyText(chatId: number, text: string): Promise<string> {
+	// "/city@my_bot Нью Йорк" -> команда "/city", аргумент "Нью Йорк"
+	const [first = "", ...rest] = text.trim().split(/\s+/);
+	const command = first.split("@")[0];
 
 	try {
-		if (command === "/weather") return await weatherText();
+		if (command === "/city") return await cityText(chatId, rest.join(" "));
+		if (command === "/weather") return await weatherText(chatId);
 		if (command === "/rates") return await ratesText();
 		return HELP_TEXT;
 	} catch (error) {
@@ -90,7 +127,7 @@ async function sendMessage(chatId: number, text: string): Promise<void> {
 }
 
 async function handleMessage(chatId: number, text: string): Promise<void> {
-	await sendMessage(chatId, await replyText(text));
+	await sendMessage(chatId, await replyText(chatId, text));
 }
 
 // ---------- Webhook ----------
